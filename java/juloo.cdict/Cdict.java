@@ -14,10 +14,11 @@ public class Cdict
     public final long prefix_ptr;
     /** Index before alias resolution. Used internally. */
     public final int original_index;
+    private Cdict _owner;
 
     // Constructed from C code.
     private Result()
-    { found = false; index = -1; prefix_ptr = 0; original_index = -1; }
+    { found = false; index = -1; prefix_ptr = 0; original_index = -1; _owner = null; }
   }
 
   /** Dictionary name. */
@@ -38,9 +39,13 @@ public class Cdict
       return null. */
   public Result find(String word)
   {
-    if (word == null)
+    if (word == null || _ptr == 0)
       return new Result();
-    return find_native(_ptr, word);
+    Result r = find_native(_ptr, word);
+    if (r == null)
+      return new Result();
+    r._owner = this;
+    return r;
   }
 
   /** Lookup the frequency of a word. The frequency ranges from 0 to 15
@@ -50,7 +55,7 @@ public class Cdict
       [distance]. */
   public int freq(int index)
   {
-    if (index < 0)
+    if (index < 0 || _ptr == 0)
       return 0;
     return freq_native(_ptr, index);
   }
@@ -59,9 +64,10 @@ public class Cdict
       in [Result.index] or returned by [suffixes] and [distance]. */
   public String word(int index)
   {
-    if (index < 0)
+    if (index < 0 || _ptr == 0)
       return "";
-    return word_native(_ptr, index);
+    String w = word_native(_ptr, index);
+    return (w != null) ? w : "";
   }
 
   /** Maximum number of results requested in a single call to bound native stack VLAs. */
@@ -72,7 +78,7 @@ public class Cdict
       [count] elements but might be smaller. */
   public int[] suffixes(Result result, int count)
   {
-    if (result == null || count <= 0)
+    if (result == null || result._owner != this || _ptr == 0 || count <= 0)
       return new int[0];
     return suffixes_native(_ptr, result, Math.min(count, MAX_RESULTS));
   }
@@ -85,7 +91,7 @@ public class Cdict
       [count] elements but might be smaller. */
   public int[] distance(String word, int distance, int count)
   {
-    if (word == null || distance < 0 || count <= 0)
+    if (word == null || _ptr == 0 || distance < 0 || count <= 0)
       return new int[0];
     return distance_native(_ptr, word, distance, Math.min(count, MAX_RESULTS));
   }

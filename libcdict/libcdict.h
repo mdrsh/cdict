@@ -18,6 +18,9 @@ typedef struct
   int aliases_length;
   uint8_t const *aliases_keys;
   uint8_t const *aliases_values;
+  uint8_t const *data_start;
+  uint8_t const *data_end;
+  size_t freq_size;
 } cdict_t;
 
 typedef struct

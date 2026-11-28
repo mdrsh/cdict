@@ -41,7 +41,7 @@ typedef enum
 
 #define PTR_IS_FINAL(PTR) (bool)((PTR) & PTR_FLAG_FINAL)
 #define PTR_NODE(PTR, PARENT_NODE) \
-  (((void const*)(PARENT_NODE)) + (((int)(PTR)) & PTR_OFFSET_MASK))
+  (((uint8_t const*)(PARENT_NODE)) + (int)(((uint32_t)(PTR)) & (uint32_t)PTR_OFFSET_MASK))
 
 /** Sized integer arrays. */
 
@@ -70,13 +70,13 @@ static inline int sized_int_array_unsigned(uint8_t const *ar, format_t fmt, int 
   ar = ar + FORMAT_ARRAY_INDEX(fmt, i);
   uint8_t ar0 = ar[0];
   if (fmt == FORMAT_4_BITS)
-    return (i & 1) ? ar0 >> 4 : ar0 & 0xF;
+    return (i & 1) ? (ar0 >> 4) : (ar0 & 0xF);
   if (fmt == FORMAT_16_BITS)
-    return ((ar0 << 8) | ar[1]);
-  return (int)(unsigned)((ar0 << 16) | (ar[1] << 8) | ar[2]);
+    return (int)(((uint32_t)ar0 << 8) | (uint32_t)ar[1]);
+  return (int)(((uint32_t)ar0 << 16) | ((uint32_t)ar[1] << 8) | (uint32_t)ar[2]);
 }
 
-/** Access the [i]th unsigned integer in array [ar] of format [fmt]. */
+/** Access the [i]th signed integer in array [ar] of format [fmt]. */
 static inline int sized_int_array_signed(uint8_t const *ar, format_t fmt, int i)
 {
   if (fmt == FORMAT_8_BITS)
@@ -84,11 +84,23 @@ static inline int sized_int_array_signed(uint8_t const *ar, format_t fmt, int i)
   ar = ar + FORMAT_ARRAY_INDEX(fmt, i);
   uint8_t ar0 = ar[0];
   if (fmt == FORMAT_4_BITS)
-    return (i & 1) ? ((int8_t)ar0) >> 4 :
-      (ar0 & 0x8) ? (int)ar0 | ~0xF : ar0 & 0x7;
+  {
+    uint32_t v = (i & 1) ? ((uint32_t)ar0 >> 4) : ((uint32_t)ar0 & 0xFu);
+    if (v & 0x8u)
+      v |= 0xFFFFFFF0u;
+    return (int)(int32_t)v;
+  }
   if (fmt == FORMAT_16_BITS)
-    return ((int)((int8_t)ar0 << 8) | ar[1]);
-  return (int)(((int8_t)ar0 << 16) | (ar[1] << 8) | ar[2]);
+  {
+    uint32_t v = ((uint32_t)ar0 << 8) | (uint32_t)ar[1];
+    if (v & 0x8000u)
+      v |= 0xFFFF0000u;
+    return (int)(int32_t)v;
+  }
+  uint32_t v = ((uint32_t)ar0 << 16) | ((uint32_t)ar[1] << 8) | (uint32_t)ar[2];
+  if (v & 0x800000u)
+    v |= 0xFF000000u;
+  return (int)(int32_t)v;
 }
 
 /** BRANCHES nodes (size = 2 bytes + (1 + X + Y) * n_branches)

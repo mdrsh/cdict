@@ -7,17 +7,99 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define CDICT_MAX_DEPTH 256
+
 static inline int decode_int24(uint8_t const *ar)
 {
-  return (((int)(int8_t)ar[0]) << 16) | (ar[1] << 8) | ar[2];
+  uint32_t v = ((uint32_t)ar[0] << 16) | ((uint32_t)ar[1] << 8) | (uint32_t)ar[2];
+  if (v & 0x800000u)
+    v |= 0xFF000000u;
+  return (int)(int32_t)v;
 }
 
 static inline int decode_int32(uint8_t const *ar)
 {
-  return (decode_int24(ar) << 8) | ar[3];
+  uint32_t v = ((uint32_t)ar[0] << 24) | ((uint32_t)ar[1] << 16)
+             | ((uint32_t)ar[2] << 8) | (uint32_t)ar[3];
+  return (int)(int32_t)v;
 }
 
 static inline int min(int a, int b) { return (a < b) ? a : b; }
+
+static inline bool is_valid_format(int fmt)
+{
+  return fmt == FORMAT_4_BITS || fmt == FORMAT_8_BITS
+      || fmt == FORMAT_16_BITS || fmt == FORMAT_24_BITS;
+}
+
+static inline bool range_in_bounds(uint8_t const *start, uint8_t const *end,
+    int off, size_t len)
+{
+  if (start == NULL || end == NULL || off < 0)
+    return false;
+  ptrdiff_t total = end - start;
+  if (total < 0 || off > total)
+    return false;
+  return len <= (size_t)(total - off);
+}
+
+static inline bool node_is_valid(uint8_t const *start, uint8_t const *end,
+    void const *node)
+{
+  if (node == NULL || start == NULL || end == NULL)
+    return false;
+  uintptr_t un = (uintptr_t)node;
+  uintptr_t us = (uintptr_t)start;
+  uintptr_t ue = (uintptr_t)end;
+  if (un < us || un >= ue)
+    return false;
+  size_t avail = (size_t)(ue - un);
+  switch (NODE_KIND(node))
+  {
+    case BRANCHES:
+    {
+      if (avail < sizeof(branches_t))
+        return false;
+      branches_t const *b = (branches_t const*)node;
+      if (!is_valid_format(BRANCHES_BRANCHES_FORMAT(b))
+          || !is_valid_format(BRANCHES_NUMBERS_FORMAT(b)))
+        return false;
+      size_t len = b->length;
+      size_t total = sizeof(branches_t) + len
+          + (size_t)FORMAT_ARRAY_SIZE(BRANCHES_BRANCHES_FORMAT(b), len)
+          + (size_t)FORMAT_ARRAY_SIZE(BRANCHES_NUMBERS_FORMAT(b), len);
+      return avail >= total;
+    }
+    case PREFIX:
+    {
+      if (avail < sizeof(prefix_t))
+        return false;
+      prefix_t const *p = (prefix_t const*)node;
+      size_t plen = PREFIX_LENGTH(p);
+      return plen > 0 && avail >= sizeof(prefix_t) + plen;
+    }
+    default:
+      return false;
+  }
+}
+
+static inline void const *safe_ptr_node(cdict_t const *dict,
+    void const *parent_node, int ptr)
+{
+  if (dict == NULL || parent_node == NULL || dict->data_start == NULL || dict->data_end == NULL)
+    return NULL;
+  if ((uint8_t const*)parent_node < dict->data_start
+      || (uint8_t const*)parent_node >= dict->data_end)
+    return NULL;
+  ptrdiff_t parent_off = (uint8_t const*)parent_node - dict->data_start;
+  ptrdiff_t total = dict->data_end - dict->data_start;
+  int rel = (int)((uint32_t)ptr & (uint32_t)PTR_OFFSET_MASK);
+  ptrdiff_t target_off = parent_off + rel;
+  if (target_off < 0 || target_off >= total)
+    return NULL;
+  void const *node = dict->data_start + target_off;
+  return node_is_valid(dict->data_start, dict->data_end, node) ? node : NULL;
+}
 
 /** ************************************************************************
     cdict_of_string
@@ -26,19 +108,53 @@ static inline int min(int a, int b) { return (a < b) ? a : b; }
 cdict_cnstr_result_t cdict_of_string(char const *data, int size,
     cdict_header_t *dst)
 {
-  if (data == NULL || size < (int)sizeof(header_t))
+  if (data == NULL || dst == NULL || size < (int)sizeof(header_t))
     return CDICT_NOT_A_DICTIONARY;
   header_t const *src_h = (void const*)data;
   if (memcmp(src_h->magic, HEADER_MAGIC, sizeof(src_h->magic)) != 0)
     return CDICT_NOT_A_DICTIONARY;
   if (src_h->version != FORMAT_VERSION)
     return CDICT_UNSUPPORTED_FORMAT;
-  int min_size = (int)sizeof(header_t) + (int)src_h->dict_count * (int)sizeof(dict_header_t);
+  int n_dicts = src_h->dict_count;
+  int min_size = (int)sizeof(header_t) + n_dicts * (int)sizeof(dict_header_t);
   if (size < min_size)
     return CDICT_NOT_A_DICTIONARY;
+  uint8_t const *start = (uint8_t const*)data;
+  uint8_t const *end = start + size;
+  for (int i = 0; i < n_dicts; i++)
+  {
+    dict_header_t const *dh = &src_h->dicts[i];
+    int name_off = decode_int32(dh->name_off);
+    int root_off = decode_int32(dh->root_ptr);
+    int freq_off = decode_int32(dh->freq_off);
+    int aliases_len = decode_int24(dh->aliases_length);
+    if (name_off < min_size || !range_in_bounds(start, end, name_off, 1)
+        || memchr(start + name_off, '\0', (size_t)(size - name_off)) == NULL)
+      return CDICT_NOT_A_DICTIONARY;
+    if (root_off < min_size || !range_in_bounds(start, end, root_off, 1)
+        || !node_is_valid(start, end, start + root_off))
+      return CDICT_NOT_A_DICTIONARY;
+    if (freq_off < min_size || freq_off > size)
+      return CDICT_NOT_A_DICTIONARY;
+    if (aliases_len < 0)
+      return CDICT_NOT_A_DICTIONARY;
+    if (aliases_len > 0)
+    {
+      int ak_fmt = ALIASES_KEY_FORMAT(dh);
+      int av_fmt = ALIASES_VALUES_FORMAT(dh);
+      int ak_off = decode_int32(dh->aliases_keys);
+      int av_off = decode_int32(dh->aliases_values);
+      if (!is_valid_format(ak_fmt) || !is_valid_format(av_fmt))
+        return CDICT_NOT_A_DICTIONARY;
+      if (ak_off < min_size || av_off < min_size
+          || !range_in_bounds(start, end, ak_off, FORMAT_ARRAY_SIZE(ak_fmt, (size_t)aliases_len))
+          || !range_in_bounds(start, end, av_off, FORMAT_ARRAY_SIZE(av_fmt, (size_t)aliases_len)))
+        return CDICT_NOT_A_DICTIONARY;
+    }
+  }
   *dst = (cdict_header_t){
     .data = data,
-    .n_dicts = src_h->dict_count,
+    .n_dicts = n_dicts,
     .total_size = size
   };
   return CDICT_OK;
@@ -46,16 +162,25 @@ cdict_cnstr_result_t cdict_of_string(char const *data, int size,
 
 void cdict_get_dict(cdict_header_t const *header, int i, cdict_t *dst)
 {
-  void const *data = header->data;
-  dict_header_t const *dh = &((header_t const*)data)->dicts[i];
+  if (header == NULL || dst == NULL || i < 0 || i >= header->n_dicts)
+    return;
+  uint8_t const *start = (uint8_t const*)header->data;
+  uint8_t const *end = start + header->total_size;
+  dict_header_t const *dh = &((header_t const*)start)->dicts[i];
+  int freq_off = decode_int32(dh->freq_off);
+  int aliases_len = decode_int24(dh->aliases_length);
   *dst = (cdict_t){
-    .name = data + decode_int32(dh->name_off),
-    .root_node = data + decode_int32(dh->root_ptr),
-    .freq = data + decode_int32(dh->freq_off),
+    .name = (char const*)(start + decode_int32(dh->name_off)),
+    .root_node = start + decode_int32(dh->root_ptr),
+    .freq = start + freq_off,
     .aliases_header = dh->aliases_header,
-    .aliases_length = decode_int24(dh->aliases_length),
-    .aliases_keys = data + decode_int32(dh->aliases_keys),
-    .aliases_values = data + decode_int32(dh->aliases_values),
+    .aliases_length = aliases_len,
+    .aliases_keys = (aliases_len > 0) ? (start + decode_int32(dh->aliases_keys)) : NULL,
+    .aliases_values = (aliases_len > 0) ? (start + decode_int32(dh->aliases_values)) : NULL,
+    .data_start = start,
+    .data_end = end,
+    .freq_size = (freq_off >= 0 && freq_off <= header->total_size)
+        ? (size_t)(header->total_size - freq_off) : 0,
   };
 }
 
@@ -95,11 +220,11 @@ static int complete_tree_search_unsigned(uint8_t const *ar, format_t fmt,
 /** Return the new index if an alias exists or [-1]. */
 static int resolve_alias(cdict_t const *dict, int index)
 {
-  if (dict->aliases_length == 0)
+  if (dict == NULL || dict->aliases_length <= 0 || index < 0)
     return -1;
   int i =
     complete_tree_search_unsigned(dict->aliases_keys,
-        ALIASES_KEY_FORMAT(dict), dict->aliases_length, index);
+        ALIASES_KEY_FORMAT(dict), (unsigned int)dict->aliases_length, (unsigned int)index);
   if (i < 0)
     return -1;
   return sized_int_array_unsigned(dict->aliases_values,
@@ -110,23 +235,21 @@ static int resolve_alias(cdict_t const *dict, int index)
     cdict_find
     ************************************************************************ */
 
-static void cdict_find_node(void const *parent_node, int ptr,
-    char const *word, char const *end, int index, cdict_result_t *result);
+static void cdict_find_node(cdict_t const *dict, void const *parent_node, int ptr,
+    char const *word, char const *end, int index, cdict_result_t *result, int depth);
 
-static void cdict_find_branches(branches_t const *b,
-    char const *word, char const *end, int index, cdict_result_t *result)
+static void cdict_find_branches(cdict_t const *dict, branches_t const *b,
+    char const *word, char const *end, int index, cdict_result_t *result, int depth)
 {
-  uchar c = *word;
+  uchar c = (uchar)*word;
   int len = b->length;
   for (int i = 0; i < len;)
   {
-    // [l] is NUL when stepping outside of the tree but [k] cannot be NUL so we
-    // don't have to check for this case.
     uchar l = b->labels[i];
     if (c == l)
     {
       index += branch_number(b, i);
-      cdict_find_node(b, branch(b, i), word + 1, end, index, result);
+      cdict_find_node(dict, b, branch(b, i), word + 1, end, index, result, depth + 1);
       return;
     }
     else if (c < l)
@@ -145,28 +268,32 @@ static void find_ends(intptr_t prefix_ptr, int index, bool found,
   result->original_index = index;
 }
 
-static void cdict_find_prefix(prefix_t const *node,
-    char const *word, char const *end, int index, cdict_result_t *result)
+static void cdict_find_prefix(cdict_t const *dict, prefix_t const *node,
+    char const *word, char const *end, int index, cdict_result_t *result, int depth)
 {
   uchar const *prefix = node->prefix;
   uchar const *prefix_end = prefix + PREFIX_LENGTH(node);
   int next_ptr = decode_int24(node->next_ptr);
-  while (true)
+  while (word < end && prefix < prefix_end)
   {
-    uchar c = *word++;
+    uchar c = (uchar)*word++;
     if (c != *(prefix++)) return; // Prefix doesn't match
-    if (prefix == prefix_end) // Prefix matches
-      return cdict_find_node(node, next_ptr, word, end, index, result);
-    if (word == end) // Query ends
-      return find_ends(PREFIX_PTR(next_ptr, node), index, false, result);
   }
+  if (prefix == prefix_end) // Prefix matches
+    return cdict_find_node(dict, node, next_ptr, word, end, index, result, depth + 1);
+  if (word == end) // Query ends inside prefix
+    return find_ends(PREFIX_PTR(next_ptr, node), index, false, result);
 }
 
-static void cdict_find_node(void const *parent_node, int ptr,
-    char const *word, char const *end, int index, cdict_result_t *result)
+static void cdict_find_node(cdict_t const *dict, void const *parent_node, int ptr,
+    char const *word, char const *end, int index, cdict_result_t *result, int depth)
 {
+  if (depth >= CDICT_MAX_DEPTH)
+    return;
   bool is_final = PTR_IS_FINAL(ptr);
-  void const *node = PTR_NODE(ptr, parent_node);
+  void const *node = safe_ptr_node(dict, parent_node, ptr);
+  if (node == NULL)
+    return;
   if (word == end)
     return find_ends(PREFIX_PTR(ptr, parent_node), index, is_final, result);
   if (is_final)
@@ -174,8 +301,8 @@ static void cdict_find_node(void const *parent_node, int ptr,
   switch (NODE_KIND(node))
   {
     case BRANCHES:
-      return cdict_find_branches(node, word, end, index, result);
-    case PREFIX: return cdict_find_prefix(node, word, end, index, result);
+      return cdict_find_branches(dict, node, word, end, index, result, depth);
+    case PREFIX: return cdict_find_prefix(dict, node, word, end, index, result, depth);
     default: return;
   }
 }
@@ -186,9 +313,13 @@ static void cdict_find_node(void const *parent_node, int ptr,
 void cdict_find(cdict_t const *dict, char const *word, int word_size,
     cdict_result_t *result)
 {
+  if (result == NULL)
+    return;
   *result = RESULT_T_INIT;
-  cdict_find_node(dict->root_node, 0, word, word + word_size, 0,
-      result);
+  if (dict == NULL || word == NULL || word_size < 0 || dict->root_node == NULL)
+    return;
+  cdict_find_node(dict, dict->root_node, 0, word, word + word_size, 0,
+      result, 0);
   if (result->found)
   {
     int alias = resolve_alias(dict, result->index);
@@ -203,6 +334,9 @@ void cdict_find(cdict_t const *dict, char const *word, int word_size,
 
 int cdict_freq(cdict_t const *dict, int index)
 {
+  if (dict == NULL || dict->freq == NULL || index < 0
+      || (size_t)(index / 2) >= dict->freq_size)
+    return 0;
   uint8_t f = dict->freq[index / 2];
   if (index & 1) f = f >> 4;
   return f & 0xF;
@@ -212,11 +346,11 @@ int cdict_freq(cdict_t const *dict, int index)
     cdict_word
     ************************************************************************ */
 
-static int cdict_word_node(void const *parent_node, int ptr, int index,
-    char *dst, int dsti, int max_len);
+static int cdict_word_node(cdict_t const *dict, void const *parent_node, int ptr, int index,
+    char *dst, int dsti, int max_len, int depth);
 
-static int cdict_word_branches(branches_t const *b, int index,
-    char *dst, int dsti, int max_len)
+static int cdict_word_branches(cdict_t const *dict, branches_t const *b, int index,
+    char *dst, int dsti, int max_len, int depth)
 {
   // The 'number' field of each transition is in the same order as the labels.
   int len = b->length;
@@ -238,12 +372,12 @@ static int cdict_word_branches(branches_t const *b, int index,
   }
   if (next == 0)
     return dsti;
-  return cdict_word_node(b, next, index - next_number, dst, dsti + 1,
-      max_len);
+  return cdict_word_node(dict, b, next, index - next_number, dst, dsti + 1,
+      max_len, depth + 1);
 }
 
-static int cdict_word_prefix(prefix_t const *p, int index,
-    char *dst, int dsti, int max_len)
+static int cdict_word_prefix(cdict_t const *dict, prefix_t const *p, int index,
+    char *dst, int dsti, int max_len, int depth)
 {
   int end = dsti + PREFIX_LENGTH(p);
   uchar const *prefix = p->prefix;
@@ -251,15 +385,17 @@ static int cdict_word_prefix(prefix_t const *p, int index,
     end = max_len;
   while (dsti < end)
     dst[dsti++] = *(prefix++);
-  return cdict_word_node(p, decode_int24(p->next_ptr), index, dst, end, max_len);
+  return cdict_word_node(dict, p, decode_int24(p->next_ptr), index, dst, end, max_len, depth + 1);
 }
 
-static int cdict_word_node(void const *parent_node, int ptr, int index,
-    char *dst, int dsti, int max_len)
+static int cdict_word_node(cdict_t const *dict, void const *parent_node, int ptr, int index,
+    char *dst, int dsti, int max_len, int depth)
 {
-  if (dsti >= max_len)
+  if (dsti >= max_len || depth >= CDICT_MAX_DEPTH)
     return dsti;
-  void const *node = PTR_NODE(ptr, parent_node);
+  void const *node = safe_ptr_node(dict, parent_node, ptr);
+  if (node == NULL)
+    return dsti;
   if (PTR_IS_FINAL(ptr))
   {
     if (index == 0)
@@ -268,15 +404,17 @@ static int cdict_word_node(void const *parent_node, int ptr, int index,
   }
   switch (NODE_KIND(node))
   {
-    case BRANCHES: return cdict_word_branches(node, index, dst, dsti, max_len);
-    case PREFIX: return cdict_word_prefix(node, index, dst, dsti, max_len);
+    case BRANCHES: return cdict_word_branches(dict, node, index, dst, dsti, max_len, depth);
+    case PREFIX: return cdict_word_prefix(dict, node, index, dst, dsti, max_len, depth);
   }
   return dsti;
 }
 
 int cdict_word(cdict_t const *dict, int index, char *dst, int max_length)
 {
-  return cdict_word_node(dict->root_node, 0, index, dst, 0, max_length);
+  if (dict == NULL || dst == NULL || index < 0 || max_length <= 0 || dict->root_node == NULL)
+    return 0;
+  return cdict_word_node(dict, dict->root_node, 0, index, dst, 0, max_length, 0);
 }
 
 /** ************************************************************************
@@ -389,20 +527,24 @@ static void priority_add_resolved(cdict_t const *dict, priority_t *dst,
     ************************************************************************ */
 
 static void suffixes(cdict_t const *dict, void const *parent_node, int ptr,
-    int index, priority_t *dst);
+    int index, priority_t *dst, int depth);
 
 static void suffixes_branches(cdict_t const *dict, branches_t const *b,
-    int index, priority_t *dst)
+    int index, priority_t *dst, int depth)
 {
   int len = b->length;
   for (int i = 0; i < len; i++)
-    suffixes(dict, b, branch(b, i), index + branch_number(b, i), dst);
+    suffixes(dict, b, branch(b, i), index + branch_number(b, i), dst, depth + 1);
 }
 
 static void suffixes(cdict_t const *dict, void const *parent_node, int ptr,
-    int index, priority_t *dst)
+    int index, priority_t *dst, int depth)
 {
-  void const *node = PTR_NODE(ptr, parent_node);
+  if (depth >= CDICT_MAX_DEPTH)
+    return;
+  void const *node = safe_ptr_node(dict, parent_node, ptr);
+  if (node == NULL)
+    return;
   if (PTR_IS_FINAL(ptr))
   {
     priority_add_resolved(dict, dst, index);
@@ -411,11 +553,11 @@ static void suffixes(cdict_t const *dict, void const *parent_node, int ptr,
   switch (NODE_KIND(node))
   {
     case BRANCHES:
-      suffixes_branches(dict, node, index, dst);
+      suffixes_branches(dict, node, index, dst, depth);
       break;
     case PREFIX:
       suffixes(dict, node, decode_int24(((prefix_t const*)node)->next_ptr),
-          index, dst);
+          index, dst, depth + 1);
       break;
   }
 }
@@ -423,13 +565,17 @@ static void suffixes(cdict_t const *dict, void const *parent_node, int ptr,
 int cdict_suffixes(cdict_t const *dict, cdict_result_t const *r, int *dst,
     int count)
 {
-  if (r->prefix_ptr == 0)
+  if (dict == NULL || r == NULL || dst == NULL || count <= 0 || r->prefix_ptr == 0)
+    return 0;
+  void const *parent = PREFIX_PTR_PARENT(r->prefix_ptr);
+  if (dict->data_start == NULL || dict->data_end == NULL
+      || (uint8_t const*)parent < dict->data_start
+      || (uint8_t const*)parent >= dict->data_end)
     return 0;
   word_freq_t words[count];
   priority_t queue;
   priority_init(&queue, words, count);
-  suffixes(dict, PREFIX_PTR_PARENT(r->prefix_ptr),
-      PREFIX_PTR_PTR(r->prefix_ptr), r->original_index, &queue);
+  suffixes(dict, parent, PREFIX_PTR_PTR(r->prefix_ptr), r->original_index, &queue, 0);
   return priority_to_sorted_array(&queue, dst, count);
 }
 
@@ -438,27 +584,27 @@ int cdict_suffixes(cdict_t const *dict, cdict_result_t const *r, int *dst,
     ************************************************************************ */
 
 static void distance(cdict_t const *dict, void const *parent_node, int ptr,
-    char const *word, char const *end, int index, int dist, priority_t *q);
+    char const *word, char const *end, int index, int dist, priority_t *q, int depth);
 
 static void distance_branches(cdict_t const *dict, branches_t const *b,
-    char const *word, char const *end, int index, int dist, priority_t *q)
+    char const *word, char const *end, int index, int dist, priority_t *q, int depth)
 {
   int len = b->length;
-  uchar c = *word;
+  uchar c = (uchar)*word;
   for (int i = 0; i < len; i++)
   {
     int next_index = index + branch_number(b, i);
     int bi = branch(b, i);
     if (c == b->labels[i])
     {
-      distance(dict, b, bi, word + 1, end, next_index, dist, q);
+      distance(dict, b, bi, word + 1, end, next_index, dist, q, depth + 1);
     }
     else
     {
       // Change a letter
-      distance(dict, b, bi, word + 1, end, next_index, dist - 1, q);
+      distance(dict, b, bi, word + 1, end, next_index, dist - 1, q, depth + 1);
       // Add a letter
-      distance(dict, b, bi, word, end, next_index, dist - 1, q);
+      distance(dict, b, bi, word, end, next_index, dist - 1, q, depth + 1);
     }
   }
 }
@@ -467,6 +613,8 @@ static void distance_branches(cdict_t const *dict, branches_t const *b,
 static int levenshtein_distance(char const *a, int a_length,
     char const *b, int b_length)
 {
+  if (a_length < 0) a_length = 0;
+  if (b_length < 0) b_length = 0;
   // From https://en.wikipedia.org/wiki/Levenshtein_distance
   int array[(b_length + 1) * 2];
   int *v0 = array;
@@ -490,10 +638,10 @@ static int levenshtein_distance(char const *a, int a_length,
 }
 
 static void distance_prefix(cdict_t const *dict, prefix_t const *p,
-    char const *word, char const *end, int index, int dist, priority_t *q)
+    char const *word, char const *end, int index, int dist, priority_t *q, int depth)
 {
   int len = PREFIX_LENGTH(p);
-  int word_len = ((intptr_t)end) - ((intptr_t)word);
+  int word_len = (int)(((intptr_t)end) - ((intptr_t)word));
   int common_len = min(word_len, len);
   int pdist =
     levenshtein_distance(word, common_len, (char const*)p->prefix, common_len);
@@ -501,30 +649,34 @@ static void distance_prefix(cdict_t const *dict, prefix_t const *p,
   if (word_len < len)
   {
     if (pdist + 1 == dist)
-      return suffixes(dict, p, next_ptr, index, q);
+      return suffixes(dict, p, next_ptr, index, q, depth + 1);
     pdist += len - word_len;
   }
   int next_dist = dist - pdist;
   for (int i = common_len; i >= 0 && next_dist >= 0; i--)
   {
     // Add suffixes of 'p', including the empty suffix.
-    distance(dict, p, next_ptr, word + i, end, index, next_dist, q);
+    distance(dict, p, next_ptr, word + i, end, index, next_dist, q, depth + 1);
     next_dist--;
   }
 }
 
 static void distance(cdict_t const *dict, void const *parent_node, int ptr,
-    char const *word, char const *end, int index, int dist, priority_t *q)
+    char const *word, char const *end, int index, int dist, priority_t *q, int depth)
 {
+  if (depth >= CDICT_MAX_DEPTH)
+    return;
   if (dist == 0)
   {
     cdict_result_t r = RESULT_T_INIT;
-    cdict_find_node(parent_node, ptr, word, end, index, &r);
+    cdict_find_node(dict, parent_node, ptr, word, end, index, &r, depth);
     if (r.found)
       priority_add_resolved(dict, q, r.index);
     return;
   }
-  void const *node = PTR_NODE(ptr, parent_node);
+  void const *node = safe_ptr_node(dict, parent_node, ptr);
+  if (node == NULL)
+    return;
   if (PTR_IS_FINAL(ptr))
     index++;
   if (word == end)
@@ -533,26 +685,29 @@ static void distance(cdict_t const *dict, void const *parent_node, int ptr,
     // Remove the final flag before calling [suffixes] to avoid returning the
     // queried word and to avoid incrementing [index] twice.
     if (dist == 1)
-      suffixes(dict, node, 0, index, q);
+      suffixes(dict, node, 0, index, q, depth + 1);
     return;
   }
   switch (NODE_KIND(node))
   {
     case BRANCHES:
       // Remove a letter
-      distance(dict, node, 0, word + 1, end, index, dist - 1, q);
-      return distance_branches(dict, node, word, end, index, dist, q);
+      distance(dict, node, 0, word + 1, end, index, dist - 1, q, depth + 1);
+      return distance_branches(dict, node, word, end, index, dist, q, depth);
     case PREFIX:
-      return distance_prefix(dict, node, word, end, index, dist, q);
+      return distance_prefix(dict, node, word, end, index, dist, q, depth);
   }
 }
 
 int cdict_distance(cdict_t const *dict, char const *word, int wlen, int dist,
     int *dst, int count)
 {
+  if (dict == NULL || word == NULL || dst == NULL || wlen < 0 || dist < 0
+      || count <= 0 || dict->root_node == NULL)
+    return 0;
   word_freq_t words[count];
   priority_t queue;
   priority_init(&queue, words, count);
-  distance(dict, dict->root_node, 0, word, word + wlen, 0, dist, &queue);
+  distance(dict, dict->root_node, 0, word, word + wlen, 0, dist, &queue, 0);
   return priority_to_sorted_array(&queue, dst, count);
 }
